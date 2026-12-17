@@ -18,7 +18,19 @@ const module_specs = [_]ModuleSpec{
     .{ .name = "dyn-loader", .dir = "src/dyn-loader" },
 };
 
+var io: std.Io.Threaded = .init_single_threaded;
+
+const required_zig = std.SemanticVersion{ .major = 0, .minor = 17, .patch = 0 };
+comptime {
+    const found = builtin.zig_version;
+    if (found.major != required_zig.major or found.minor != required_zig.minor or
+        found.order(required_zig) == .lt)
+        @compileError("emacs-util-mods requires Zig 0.17.x, found " ++ builtin.zig_version_string);
+}
+
 pub fn build(b: *std.Build) void {
+    if (b.option(bool, "source-only", "Expose package sources without configuring standalone builds") orelse false) return;
+
     const default_target: std.Target.Query = switch (builtin.os.tag) {
         .windows => .{
             .cpu_arch = builtin.cpu.arch,
@@ -57,8 +69,8 @@ pub fn build(b: *std.Build) void {
 
 pub fn resolveEmacsIncludePath(b: *std.Build) std.Build.LazyPath {
     return switch (resolveEmacsIncludeSource(
-        b.graph.env_map.get("EMACS_INCLUDE_DIR"),
-        b.graph.env_map.get("EMACS_SOURCE_DIR"),
+        b.graph.environ_map.get("EMACS_INCLUDE_DIR"),
+        b.graph.environ_map.get("EMACS_SOURCE_DIR"),
     )) {
         .include_dir => |dir| .{ .cwd_relative = dir },
         .source_dir => |dir| blk: {
@@ -198,18 +210,19 @@ fn replaceOwned(
 }
 
 fn readFileAllocAbsolute(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const file = try std.fs.openFileAbsolute(path, .{});
-    defer file.close();
-    return try file.readToEndAlloc(allocator, std.math.maxInt(usize));
+    const file = try std.Io.Dir.openFileAbsolute(io.io(), path, .{});
+    defer file.close(io.io());
+    var reader = file.reader(io.io(), &.{});
+    return reader.interface.allocRemaining(allocator, .unlimited);
 }
 
 fn pathExistsAbsolute(path: []const u8) bool {
-    std.fs.accessAbsolute(path, .{}) catch return false;
+    std.Io.Dir.accessAbsolute(io.io(), path, .{}) catch return false;
     return true;
 }
 
 fn pathExistsRelative(path: []const u8) bool {
-    std.fs.cwd().access(path, .{}) catch return false;
+    std.Io.Dir.cwd().access(io.io(), path, .{}) catch return false;
     return true;
 }
 

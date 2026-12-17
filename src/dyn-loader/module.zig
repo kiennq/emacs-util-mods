@@ -1,6 +1,7 @@
 const std = @import("std");
 const emacs = @import("emacs");
 const abi = @import("abi.zig");
+const loader_io = @import("io.zig");
 const state = @import("state.zig");
 
 const c = emacs.c;
@@ -34,7 +35,7 @@ pub fn validateGenericManifest(
     const exports = manifest.exports[0..manifest.exports_len];
     for (exports, 0..) |descriptor, index| {
         switch (descriptor.kind) {
-            @intFromEnum(abi.ExportKind.function), @intFromEnum(abi.ExportKind.variable) => {},
+            @backingInt(abi.ExportKind.function), @backingInt(abi.ExportKind.variable) => {},
             else => return error.InvalidExportKind,
         }
 
@@ -65,7 +66,7 @@ fn generationFunctionExport(
     handle: *const state.FunctionHandle,
 ) ?*const state.ExportState {
     const descriptor = generation.exports_by_name.getPtr(handle.lisp_name) orelse return null;
-    if (descriptor.kind != @intFromEnum(abi.ExportKind.function)) return null;
+    if (descriptor.kind != @backingInt(abi.ExportKind.function)) return null;
     if (!arityMatches(handle, descriptor)) return null;
     return descriptor;
 }
@@ -106,7 +107,7 @@ fn forwardGenericExport(raw_env: ?*c.emacs_env, nargs: isize, args: [*c]c.emacs_
     const descriptor = generationFunctionExport(generation, binding) orelse {
         if (object_owned) return env.nil();
         if (generation.exports_by_name.get(binding.lisp_name)) |current| {
-            if (current.kind != @intFromEnum(abi.ExportKind.function)) {
+            if (current.kind != @backingInt(abi.ExportKind.function)) {
                 signalDynamicExportError(env, "dyn-loader: export '{s}' is no longer available", .{binding.lisp_name});
             } else {
                 signalDynamicExportError(env, "dyn-loader: export '{s}' changed signature", .{binding.lisp_name});
@@ -162,8 +163,8 @@ fn registerGenericExports(env: emacs.Env, module: *state.ModuleSlot) !void {
     const live_state = module.live_state orelse unreachable;
     for (live_state.generic_manifest.exports[0..live_state.generic_manifest.exports_len]) |*descriptor| {
         switch (descriptor.kind) {
-            @intFromEnum(abi.ExportKind.function) => try registerGenericFunction(env, module, descriptor),
-            @intFromEnum(abi.ExportKind.variable) => registerGenericVariable(env, module, descriptor),
+            @backingInt(abi.ExportKind.function) => try registerGenericFunction(env, module, descriptor),
+            @backingInt(abi.ExportKind.variable) => registerGenericVariable(env, module, descriptor),
             else => unreachable,
         }
     }
@@ -189,12 +190,14 @@ fn updateLoadedModulesVariable(env: emacs.Env) void {
 }
 
 fn readFileAllocPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    const io = loader_io.get();
     const file = if (std.fs.path.isAbsolute(path))
-        try std.fs.openFileAbsolute(path, .{})
+        try std.Io.Dir.openFileAbsolute(io, path, .{})
     else
-        try std.fs.cwd().openFile(path, .{});
-    defer file.close();
-    return try file.readToEndAlloc(allocator, std.math.maxInt(usize));
+        try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    return reader.interface.allocRemaining(allocator, .unlimited);
 }
 
 fn resolveTargetPathAlloc(
@@ -386,7 +389,7 @@ test "validateGenericManifest accepts function exports" {
     const exports = [_]abi.ExportDescriptor{
         .{
             .export_id = 1,
-            .kind = @intFromEnum(abi.ExportKind.function),
+            .kind = @backingInt(abi.ExportKind.function),
             .lisp_name = "sample--ping",
             .min_arity = 0,
             .max_arity = 0,
@@ -411,7 +414,7 @@ test "validateGenericManifest rejects missing module id" {
     const exports = [_]abi.ExportDescriptor{
         .{
             .export_id = 1,
-            .kind = @intFromEnum(abi.ExportKind.function),
+            .kind = @backingInt(abi.ExportKind.function),
             .lisp_name = "sample--ping",
             .min_arity = 0,
             .max_arity = 0,
@@ -461,7 +464,7 @@ test "validateGenericManifest rejects duplicate export names" {
     const exports = [_]abi.ExportDescriptor{
         .{
             .export_id = 1,
-            .kind = @intFromEnum(abi.ExportKind.function),
+            .kind = @backingInt(abi.ExportKind.function),
             .lisp_name = "sample--ping",
             .min_arity = 0,
             .max_arity = 0,
@@ -470,7 +473,7 @@ test "validateGenericManifest rejects duplicate export names" {
         },
         .{
             .export_id = 2,
-            .kind = @intFromEnum(abi.ExportKind.variable),
+            .kind = @backingInt(abi.ExportKind.variable),
             .lisp_name = "sample--ping",
             .min_arity = 0,
             .max_arity = 0,
@@ -512,12 +515,12 @@ test "arityMatches requires the current export to cover the captured contract" {
         .max_arity = emacs_variadic_function,
     };
 
-    try std.testing.expect(arityMatches(&fixed_handle, &.{ .export_id = 1, .kind = @intFromEnum(abi.ExportKind.function), .min_arity = 0, .max_arity = 3 }));
-    try std.testing.expect(arityMatches(&fixed_handle, &.{ .export_id = 2, .kind = @intFromEnum(abi.ExportKind.function), .min_arity = 1, .max_arity = emacs_variadic_function }));
-    try std.testing.expect(!arityMatches(&fixed_handle, &.{ .export_id = 3, .kind = @intFromEnum(abi.ExportKind.function), .min_arity = 2, .max_arity = 3 }));
-    try std.testing.expect(!arityMatches(&fixed_handle, &.{ .export_id = 4, .kind = @intFromEnum(abi.ExportKind.function), .min_arity = 0, .max_arity = 2 }));
-    try std.testing.expect(arityMatches(&variadic_handle, &.{ .export_id = 5, .kind = @intFromEnum(abi.ExportKind.function), .min_arity = 1, .max_arity = emacs_variadic_function }));
-    try std.testing.expect(!arityMatches(&variadic_handle, &.{ .export_id = 6, .kind = @intFromEnum(abi.ExportKind.function), .min_arity = 1, .max_arity = 4 }));
+    try std.testing.expect(arityMatches(&fixed_handle, &.{ .export_id = 1, .kind = @backingInt(abi.ExportKind.function), .min_arity = 0, .max_arity = 3 }));
+    try std.testing.expect(arityMatches(&fixed_handle, &.{ .export_id = 2, .kind = @backingInt(abi.ExportKind.function), .min_arity = 1, .max_arity = emacs_variadic_function }));
+    try std.testing.expect(!arityMatches(&fixed_handle, &.{ .export_id = 3, .kind = @backingInt(abi.ExportKind.function), .min_arity = 2, .max_arity = 3 }));
+    try std.testing.expect(!arityMatches(&fixed_handle, &.{ .export_id = 4, .kind = @backingInt(abi.ExportKind.function), .min_arity = 0, .max_arity = 2 }));
+    try std.testing.expect(arityMatches(&variadic_handle, &.{ .export_id = 5, .kind = @backingInt(abi.ExportKind.function), .min_arity = 1, .max_arity = emacs_variadic_function }));
+    try std.testing.expect(!arityMatches(&variadic_handle, &.{ .export_id = 6, .kind = @backingInt(abi.ExportKind.function), .min_arity = 1, .max_arity = 4 }));
 }
 
 test "loader manifest json uses module_path" {

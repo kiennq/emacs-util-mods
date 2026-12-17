@@ -3,13 +3,7 @@
 /// Provides type-safe access to emacs_env functions, cached symbol
 /// interning, and helper methods for common operations.
 const std = @import("std");
-
-pub const c = @cImport({
-    // Ensure struct timespec is fully defined on Linux (glibc gates it
-    // behind _POSIX_C_SOURCE).  Harmless on macOS/BSDs.
-    @cDefine("_POSIX_C_SOURCE", "199309L");
-    @cInclude("emacs-module.h");
-});
+pub const c = @import("emacs_c");
 
 /// Emacs value type alias for convenience.
 pub const Value = c.emacs_value;
@@ -72,11 +66,11 @@ pub const Env = struct {
         return self.raw.make_user_ptr.?(self.raw, finalizer, ptr);
     }
 
-    pub fn makeValues(self: Env, args: anytype) [std.meta.fields(@TypeOf(args)).len]Value {
-        const fields = std.meta.fields(@TypeOf(args));
-        var converted_args: [fields.len]Value = undefined;
-        inline for (fields, 0..) |field, i| {
-            converted_args[i] = self.makeValue(@field(args, field.name));
+    pub fn makeValues(self: Env, args: anytype) [@typeInfo(@TypeOf(args)).@"struct".field_names.len]Value {
+        const info = @typeInfo(@TypeOf(args)).@"struct";
+        var converted_args: [info.field_names.len]Value = undefined;
+        inline for (info.field_names, 0..) |field_name, i| {
+            converted_args[i] = self.makeValue(@field(args, field_name));
         }
         return converted_args;
     }
@@ -279,13 +273,14 @@ pub const Env = struct {
         );
     }
 
-    fn isStringLike(comptime ty: std.builtin.Type.Pointer) bool {
+    fn isStringLike(comptime ty: std.lang.Type.Pointer) bool {
         const child_info = @typeInfo(ty.child);
-        return switch (ty.size) {
+        const ret = switch (ty.size) {
             .slice => ty.child == u8,
             .one => child_info == .array and child_info.array.child == u8,
             else => false,
         };
+        return ret;
     }
 };
 
@@ -326,22 +321,20 @@ const interned_symbols = [_][:0]const u8{
 };
 
 fn SymbolCache(comptime symbols: []const [:0]const u8) type {
-    var cache_fields: [symbols.len]std.builtin.Type.StructField = undefined;
+    var names: [symbols.len][]const u8 = undefined;
+    var types: [symbols.len]type = undefined;
+    var attrs: [symbols.len]std.lang.Type.Struct.FieldAttributes = undefined;
+
     for (symbols, 0..) |symbol, i| {
-        cache_fields[i] = .{
-            .name = symbol,
-            .type = Value,
+        names[i] = symbol;
+        types[i] = Value;
+        attrs[i] = .{
+            .@"comptime" = false,
+            .@"align" = @alignOf(Value),
             .default_value_ptr = null,
-            .is_comptime = false,
-            .alignment = @alignOf(Value),
         };
     }
-    return @Type(.{ .@"struct" = .{
-        .layout = .auto,
-        .fields = &cache_fields,
-        .decls = &[_]std.builtin.Type.Declaration{},
-        .is_tuple = false,
-    } });
+    return @Struct(.auto, null, &names, &types, &attrs);
 }
 
 pub var sym: SymbolCache(&interned_symbols) = undefined;
@@ -355,8 +348,8 @@ fn ensureSymbols(env: Env) void {
 /// emacs_module_init with the environment provided by Emacs.
 pub fn initSymbols(env: Env) void {
     if (sym_initialized) return;
-    inline for (std.meta.fields(@TypeOf(sym))) |field| {
-        @field(sym, field.name) = env.makeGlobalRef(env.intern(field.name));
+    inline for (@typeInfo(@TypeOf(sym)).@"struct".field_names) |field_name| {
+        @field(sym, field_name) = env.makeGlobalRef(env.intern(field_name));
     }
     sym_initialized = true;
 }

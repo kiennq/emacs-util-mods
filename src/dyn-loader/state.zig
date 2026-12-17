@@ -3,6 +3,7 @@ const std = @import("std");
 const abi = @import("abi.zig");
 const dynlib = @import("dynlib.zig");
 const emacs = @import("emacs");
+const loader_io = @import("io.zig");
 
 pub const ExportState = struct {
     export_id: u32,
@@ -29,7 +30,162 @@ pub const GenerationStatus = enum {
     disabled,
 };
 
+const NativeCapsule = struct {
+    contract_id: [:0]u8,
+    target: abi.NativeTarget,
+
+    fn deinit(self: *NativeCapsule) void {
+        self.target.release(self.target.context);
+        std.heap.c_allocator.free(self.contract_id);
+        std.heap.c_allocator.destroy(self);
+    }
+};
+
+var native_capsules: std.AutoHashMapUnmanaged(*anyopaque, void) = .{};
+
+fn nativeUserPtrFinalizer(raw_ptr: ?*anyopaque) callconv(.c) void {
+    const ptr = raw_ptr orelse return;
+    if (!native_capsules.remove(ptr)) return;
+    const capsule: *NativeCapsule = @ptrCast(@alignCast(ptr));
+    capsule.deinit();
+}
+
+fn nativeBox(
+    raw_env: ?*emacs.c.emacs_env,
+    contract_id: [*:0]const u8,
+    target: *const abi.NativeTarget,
+) callconv(.c) emacs.c.emacs_value {
+    const raw = raw_env orelse return null;
+    if (@intFromPtr(contract_id) == 0 or @intFromPtr(target) == 0) {
+        return emacs.Env.init(raw).nil();
+    }
+    if (@intFromPtr(target.call) == 0 or
+        @intFromPtr(target.retain) == 0 or
+        @intFromPtr(target.release) == 0)
+    {
+        return emacs.Env.init(raw).nil();
+    }
+
+    const env = emacs.Env.init(raw);
+    const contract_id_copy = std.heap.c_allocator.dupeSentinel(
+        u8,
+        std.mem.span(contract_id),
+        0,
+    ) catch {
+        return env.nil();
+    };
+
+    const capsule = std.heap.c_allocator.create(NativeCapsule) catch {
+        std.heap.c_allocator.free(contract_id_copy);
+        return env.nil();
+    };
+
+    capsule.* = .{
+        .contract_id = contract_id_copy,
+        .target = target.*,
+    };
+
+    target.retain(target.context);
+    native_capsules.put(std.heap.c_allocator, capsule, {}) catch {
+        capsule.deinit();
+        return env.nil();
+    };
+
+    const value = raw.make_user_ptr.?(raw, &nativeUserPtrFinalizer, capsule);
+    if (raw.non_local_exit_check.?(raw) != emacs.c.emacs_funcall_exit_return or env.isNil(value))
+        nativeUserPtrFinalizer(capsule);
+    return value;
+}
+
+fn nativeUnbox(
+    raw_env: ?*emacs.c.emacs_env,
+    value: emacs.c.emacs_value,
+    contract_id: [*:0]const u8,
+    target: *abi.NativeTarget,
+) callconv(.c) bool {
+    if (@intFromPtr(target) == 0) return false;
+    const raw = raw_env orelse return false;
+    if (@intFromPtr(value) == 0) return false;
+    if (@intFromPtr(contract_id) == 0) return false;
+
+    const env = emacs.Env.init(raw);
+    if (!isUserPointer(env, value)) return false;
+
+    const get_finalizer = raw.get_user_finalizer orelse return false;
+    const finalizer = get_finalizer(raw, value);
+    if (finalizer == null) return false;
+    if (finalizer.? != &nativeUserPtrFinalizer) return false;
+
+    const get_user_ptr = raw.get_user_ptr orelse return false;
+    const raw_ptr = get_user_ptr(raw, value) orelse return false;
+    if (!native_capsules.contains(raw_ptr)) return false;
+    const capsule: *NativeCapsule = @ptrCast(@alignCast(raw_ptr));
+    if (!std.mem.eql(u8, capsule.contract_id, std.mem.span(contract_id))) return false;
+
+    target.* = capsule.target;
+    return true;
+}
+
+fn nativeInvoke(target: *const abi.NativeTarget, payload: *const anyopaque) callconv(.c) bool {
+    if (@intFromPtr(target) == 0) return false;
+    if (@intFromPtr(target.call) == 0) return false;
+    return target.call(target.context, payload);
+}
+
+const native_api_v1: abi.NativeApiV1 = .{
+    .box = &nativeBox,
+    .unbox = &nativeUnbox,
+    .invoke = &nativeInvoke,
+};
+
+const NativeInvokeTestContext = struct {
+    calls: u32,
+    payload_seen: u32,
+};
+
+const NativeInvokeTestPayload = struct {
+    value: u32,
+};
+
+var native_invoke_test_context: NativeInvokeTestContext = .{
+    .calls = 0,
+    .payload_seen = 0,
+};
+
+fn nativeInvokeTestCall(context: *anyopaque, payload: *const anyopaque) callconv(.c) bool {
+    const ctx: *NativeInvokeTestContext = @ptrCast(@alignCast(context));
+    const request: *const NativeInvokeTestPayload = @ptrCast(@alignCast(payload));
+    ctx.calls += 1;
+    ctx.payload_seen = request.value;
+    return request.value == 7;
+}
+
+fn nativeInvokeUnusedRetain(_: *anyopaque) callconv(.c) void {}
+
+fn nativeInvokeUnusedRelease(_: *anyopaque) callconv(.c) void {}
+
+const NativeLifetimeTestContext = struct {
+    retains: u32,
+    releases: u32,
+};
+
+var native_lifetime_test_context: NativeLifetimeTestContext = .{
+    .retains = 0,
+    .releases = 0,
+};
+
+fn nativeLifetimeTestRetain(context: *anyopaque) callconv(.c) void {
+    const ctx: *NativeLifetimeTestContext = @ptrCast(@alignCast(context));
+    ctx.retains += 1;
+}
+
+fn nativeLifetimeTestRelease(context: *anyopaque) callconv(.c) void {
+    const ctx: *NativeLifetimeTestContext = @ptrCast(@alignCast(context));
+    ctx.releases += 1;
+}
+
 fn cleanupStaleShadowCopies(allocator: std.mem.Allocator, target_path: []const u8) void {
+    const io = loader_io.get();
     const dir_path = std.fs.path.dirname(target_path) orelse ".";
     const base = std.fs.path.basename(target_path);
     const ext = std.fs.path.extension(base);
@@ -38,28 +194,30 @@ fn cleanupStaleShadowCopies(allocator: std.mem.Allocator, target_path: []const u
     defer allocator.free(prefix);
 
     var dir = if (std.fs.path.isAbsolute(dir_path))
-        std.fs.openDirAbsolute(dir_path, .{ .iterate = true }) catch return
+        std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return
     else
-        std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch return;
-    defer dir.close();
+        std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
 
     var iterator = dir.iterate();
-    while (iterator.next() catch return) |entry| {
+    while (iterator.next(io) catch return) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
         if (!std.mem.endsWith(u8, entry.name, ext)) continue;
-        dir.deleteFile(entry.name) catch {};
+        // A loaded Windows shadow DLL may still be locked.
+        dir.deleteFile(io, entry.name) catch continue;
     }
 }
 
 fn deleteLoadPath(load_path: []const u8) bool {
+    const io = loader_io.get();
     if (std.fs.path.isAbsolute(load_path)) {
-        std.fs.deleteFileAbsolute(load_path) catch |err| switch (err) {
+        std.Io.Dir.deleteFileAbsolute(io, load_path) catch |err| switch (err) {
             error.FileNotFound => return true,
             else => return false,
         };
     } else {
-        std.fs.cwd().deleteFile(load_path) catch |err| switch (err) {
+        std.Io.Dir.cwd().deleteFile(io, load_path) catch |err| switch (err) {
             error.FileNotFound => return true,
             else => return false,
         };
@@ -179,8 +337,8 @@ pub const ModuleSlot = struct {
     module_id: []u8,
     manifest_path: []u8,
     live_state: ?*LiveModuleState = null,
-    retired_states: std.ArrayListUnmanaged(*LiveModuleState) = .{},
-    bindings: std.ArrayListUnmanaged(*FunctionHandle) = .{},
+    retired_states: std.ArrayListUnmanaged(*LiveModuleState) = .empty,
+    bindings: std.ArrayListUnmanaged(*FunctionHandle) = .empty,
 
     pub fn isLoaded(self: *const ModuleSlot) bool {
         return self.live_state != null;
@@ -245,7 +403,7 @@ pub const ModuleSlot = struct {
 };
 
 var loaded_modules: std.StringHashMapUnmanaged(*ModuleSlot) = .{};
-var loaded_module_order: std.ArrayListUnmanaged(*ModuleSlot) = .{};
+var loaded_module_order: std.ArrayListUnmanaged(*ModuleSlot) = .empty;
 var module_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 // Tracks the allocator used to populate the registry collections so they
 // can be properly deinited (necessary when tests use std.testing.allocator).
@@ -265,6 +423,12 @@ fn isUserPointer(env: emacs.Env, value: emacs.c.emacs_value) bool {
     return env.raw.is_not_nil.?(env.raw, result);
 }
 
+fn isLoaderNativeUserPointer(env: emacs.Env, value: emacs.c.emacs_value) bool {
+    if (native_capsules.count() == 0) return false;
+    const get_finalizer = env.raw.get_user_finalizer orelse return false;
+    return get_finalizer(env.raw, value) == &nativeUserPtrFinalizer;
+}
+
 pub fn cleanupRetiredLoadPaths() usize {
     var removed: usize = 0;
     for (loaded_module_order.items) |module| {
@@ -282,6 +446,7 @@ pub fn trackReturnedUserPointer(
     generation: *LiveModuleState,
 ) void {
     if (!isUserPointer(env, value)) return;
+    if (isLoaderNativeUserPointer(env, value)) return;
     if (env.isNotNil(env.f("gethash", .{ value, object_generations }))) return;
     _ = env.f(
         "puthash",
@@ -331,12 +496,14 @@ fn cleanupLoadPath(load_path: []const u8, target_path: []const u8) bool {
 }
 
 fn copyShadowSource(target_path: []const u8, shadow_path: []const u8) !void {
+    const io = loader_io.get();
     if (std.fs.path.isAbsolute(target_path) and std.fs.path.isAbsolute(shadow_path)) {
-        try std.fs.copyFileAbsolute(target_path, shadow_path, .{});
+        try std.Io.Dir.copyFileAbsolute(target_path, shadow_path, io, .{});
         return;
     }
     if (!std.fs.path.isAbsolute(target_path) and !std.fs.path.isAbsolute(shadow_path)) {
-        try std.fs.cwd().copyFile(target_path, std.fs.cwd(), shadow_path, .{});
+        const cwd = std.Io.Dir.cwd();
+        try cwd.copyFile(target_path, cwd, shadow_path, io, .{});
         return;
     }
     return error.MixedPathKind;
@@ -351,10 +518,12 @@ fn createShadowCopyPath(allocator: std.mem.Allocator, target_path: []const u8) !
     const stem = base[0 .. base.len - ext.len];
 
     while (true) {
+        const rng_source: std.Random.IoSource = .{ .io = loader_io.get() };
+        const rng = rng_source.interface();
         const name = try std.fmt.allocPrint(
             allocator,
             ".{s}.load.{x}{s}",
-            .{ stem, std.crypto.random.int(u64), ext },
+            .{ stem, rng.int(u64), ext },
         );
         defer allocator.free(name);
 
@@ -385,6 +554,9 @@ pub fn openCandidate(
     const generic_init_fn = try library.lookup(abi.GenericLoaderModuleInitFn, "loader_module_init_generic");
     var generic_manifest = std.mem.zeroes(abi.GenericManifest);
     generic_init_fn(&generic_manifest);
+    if (library.lookup(abi.NativeInitFn, abi.NativeInitSymbol) catch null) |native_init| {
+        native_init(&native_api_v1);
+    }
     const cleanup = library.lookup(abi.CleanupFn, abi.CleanupSymbolName) catch null;
     errdefer if (cleanup) |cleanup_fn| cleanup_fn(null);
 
@@ -465,6 +637,13 @@ pub fn functionHandle(
 }
 
 pub fn reset() void {
+    var native_iterator = native_capsules.keyIterator();
+    while (native_iterator.next()) |capsule_ptr| {
+        const capsule: *NativeCapsule = @ptrCast(@alignCast(capsule_ptr.*));
+        capsule.deinit();
+    }
+    native_capsules.deinit(std.heap.c_allocator);
+    native_capsules = .{};
     for (loaded_module_order.items) |module| module.deinit();
     if (registry_allocator) |alloc| {
         loaded_modules.deinit(alloc);
@@ -473,7 +652,7 @@ pub fn reset() void {
     module_arena.deinit();
     module_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     loaded_modules = .{};
-    loaded_module_order = .{};
+    loaded_module_order = .empty;
     registry_allocator = null;
     next_generation_id = 1;
 }
@@ -484,6 +663,12 @@ fn testDynlibExtension() []const u8 {
         .macos => ".dylib",
         else => ".so",
     };
+}
+
+fn realPathAlloc(dir: std.Io.Dir, allocator: std.mem.Allocator) ![]u8 {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try dir.realPath(loader_io.get(), &buffer);
+    return allocator.dupe(u8, buffer[0..len]);
 }
 
 fn testBuildReloadFixture(
@@ -521,22 +706,42 @@ fn testBuildReloadFixture(
     , .{version});
     defer allocator.free(source);
 
-    const source_file = try std.fs.createFileAbsolute(source_path, .{ .truncate = true });
-    defer source_file.close();
-    try source_file.writeAll(source);
+    const io = std.testing.io;
+    const source_file = try std.Io.Dir.createFileAbsolute(io, source_path, .{ .truncate = true });
+    defer source_file.close(io);
+    var source_writer = source_file.writer(io, &.{});
+    try source_writer.interface.writeAll(source);
 
     const emit_arg = try std.fmt.allocPrint(allocator, "-femit-bin={s}", .{output_path});
     defer allocator.free(emit_arg);
+    const cache_dir = std.fs.path.dirname(output_path) orelse ".";
 
-    const result = try std.process.Child.run(.{
-        .allocator = allocator,
-        .argv = &.{ "zig", "build-lib", "-dynamic", "-O", "ReleaseSafe", source_path, emit_arg },
-        .max_output_bytes = 32 * 1024,
+    const process_allocator = std.heap.page_allocator;
+    const result = try std.process.run(process_allocator, io, .{
+        .argv = &.{
+            "zig",
+            "build-lib",
+            "-dynamic",
+            "-O",
+            "ReleaseSafe",
+            source_path,
+            emit_arg,
+            "--cache-dir",
+            cache_dir,
+            "--global-cache-dir",
+            cache_dir,
+        },
+        .stdout_limit = .limited(32 * 1024),
+        .stderr_limit = .limited(32 * 1024),
     });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
+    defer process_allocator.free(result.stdout);
+    defer process_allocator.free(result.stderr);
 
-    if (result.term != .Exited or result.term.Exited != 0) {
+    const exit_code = switch (result.term) {
+        .exited => |code| code,
+        else => 255,
+    };
+    if (exit_code != 0) {
         std.debug.print("zig build-lib failed for {s}: {s}\n", .{ output_path, result.stderr });
         return error.ZigBuildFailed;
     }
@@ -546,7 +751,7 @@ test "installCandidate stores module by module id" {
     const exports = [_]abi.ExportDescriptor{
         .{
             .export_id = 1,
-            .kind = @intFromEnum(abi.ExportKind.function),
+            .kind = @backingInt(abi.ExportKind.function),
             .lisp_name = "sample--ping",
             .min_arity = 0,
             .max_arity = 0,
@@ -587,7 +792,7 @@ test "installCandidate replaces existing module live state for reload" {
     const exports = [_]abi.ExportDescriptor{
         .{
             .export_id = 1,
-            .kind = @intFromEnum(abi.ExportKind.function),
+            .kind = @backingInt(abi.ExportKind.function),
             .lisp_name = "sample--ping",
             .min_arity = 0,
             .max_arity = 0,
@@ -648,14 +853,14 @@ test "installCandidate replaces existing module live state for reload" {
     try std.testing.expectEqual(first_generation, module.generationById(first_generation.id).?);
 }
 
-var cleanup_test_events: std.ArrayListUnmanaged(u8) = .{};
+var cleanup_test_events: std.ArrayListUnmanaged(u8) = .empty;
 
 fn recordCleanup(_: ?*emacs.c.emacs_env) callconv(.c) void {
     cleanup_test_events.append(std.testing.allocator, 'c') catch unreachable;
 }
 
 test "candidate cleanup hook runs when discarded before install" {
-    cleanup_test_events = .{};
+    cleanup_test_events = .empty;
     defer cleanup_test_events.deinit(std.testing.allocator);
 
     var candidate = CandidateModule{
@@ -674,13 +879,13 @@ test "candidate cleanup hook runs when discarded before install" {
 }
 
 test "module cleanup hook is deferred while generations remain callable" {
-    cleanup_test_events = .{};
+    cleanup_test_events = .empty;
     defer cleanup_test_events.deinit(std.testing.allocator);
 
     const exports = [_]abi.ExportDescriptor{
         .{
             .export_id = 1,
-            .kind = @intFromEnum(abi.ExportKind.function),
+            .kind = @backingInt(abi.ExportKind.function),
             .lisp_name = "sample--ping",
             .min_arity = 0,
             .max_arity = 0,
@@ -763,7 +968,7 @@ test "module cleanup hook is deferred while generations remain callable" {
 }
 
 fn testPathExists(path: []const u8) bool {
-    std.fs.accessAbsolute(path, .{}) catch |err| switch (err) {
+    std.Io.Dir.accessAbsolute(loader_io.get(), path, .{}) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return false,
     };
@@ -774,15 +979,15 @@ test "retired generation cleans an unlocked shadow copy without losing its manif
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
     const allocator = std.testing.allocator;
-    const dir_path = try tmp_dir.dir.realpathAlloc(allocator, ".");
+    const dir_path = try realPathAlloc(tmp_dir.dir, allocator);
     defer allocator.free(dir_path);
     const target_path = try std.fs.path.join(allocator, &.{ dir_path, "sample-module.dll" });
     defer allocator.free(target_path);
     const load_path = try std.fs.path.join(allocator, &.{ dir_path, ".sample-module.load.dll" });
     defer allocator.free(load_path);
 
-    try tmp_dir.dir.writeFile(.{ .sub_path = "sample-module.dll", .data = "target" });
-    try tmp_dir.dir.writeFile(.{ .sub_path = ".sample-module.load.dll", .data = "shadow" });
+    try tmp_dir.dir.writeFile(loader_io.get(), .{ .sub_path = "sample-module.dll", .data = "target" });
+    try tmp_dir.dir.writeFile(loader_io.get(), .{ .sub_path = ".sample-module.load.dll", .data = "shadow" });
 
     const live_state = try allocator.create(LiveModuleState);
     live_state.* = .{
@@ -809,15 +1014,15 @@ test "createShadowCopyPath removes stale unlocked load copies first" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
     const allocator = std.testing.allocator;
-    const dir_path = try tmp_dir.dir.realpathAlloc(allocator, ".");
+    const dir_path = try realPathAlloc(tmp_dir.dir, allocator);
     defer allocator.free(dir_path);
     const target_path = try std.fs.path.join(allocator, &.{ dir_path, "sample-module.dll" });
     defer allocator.free(target_path);
     const stale_path = try std.fs.path.join(allocator, &.{ dir_path, ".sample-module.load.stale.dll" });
     defer allocator.free(stale_path);
 
-    try tmp_dir.dir.writeFile(.{ .sub_path = "sample-module.dll", .data = "target" });
-    try tmp_dir.dir.writeFile(.{ .sub_path = ".sample-module.load.stale.dll", .data = "stale" });
+    try tmp_dir.dir.writeFile(loader_io.get(), .{ .sub_path = "sample-module.dll", .data = "target" });
+    try tmp_dir.dir.writeFile(loader_io.get(), .{ .sub_path = ".sample-module.load.stale.dll", .data = "stale" });
 
     const shadow_path = try createShadowCopyPath(allocator, target_path);
     defer allocator.free(shadow_path);
@@ -831,7 +1036,7 @@ test "module slot unload preserves stable identity and manifest path" {
     const exports = [_]abi.ExportDescriptor{
         .{
             .export_id = 1,
-            .kind = @intFromEnum(abi.ExportKind.function),
+            .kind = @backingInt(abi.ExportKind.function),
             .lisp_name = "sample--ping",
             .min_arity = 0,
             .max_arity = 0,
@@ -877,7 +1082,7 @@ test "installCandidate reuses an unloaded module slot" {
     const exports = [_]abi.ExportDescriptor{
         .{
             .export_id = 1,
-            .kind = @intFromEnum(abi.ExportKind.function),
+            .kind = @backingInt(abi.ExportKind.function),
             .lisp_name = "sample--ping",
             .min_arity = 0,
             .max_arity = 0,
@@ -941,7 +1146,7 @@ test "functionHandle reuses stable callback data for the same Lisp export contra
     const exports = [_]abi.ExportDescriptor{
         .{
             .export_id = 7,
-            .kind = @intFromEnum(abi.ExportKind.function),
+            .kind = @backingInt(abi.ExportKind.function),
             .lisp_name = "sample--ping",
             .min_arity = 0,
             .max_arity = 0,
@@ -983,7 +1188,7 @@ test "functionHandle keeps incompatible arity contracts distinct" {
     const exports = [_]abi.ExportDescriptor{
         .{
             .export_id = 7,
-            .kind = @intFromEnum(abi.ExportKind.function),
+            .kind = @backingInt(abi.ExportKind.function),
             .lisp_name = "sample--ping",
             .min_arity = 0,
             .max_arity = 0,
@@ -1019,11 +1224,68 @@ test "functionHandle keeps incompatible arity contracts distinct" {
     try std.testing.expect(first != second);
 }
 
+test "native invoke forwards target context and payload" {
+    native_invoke_test_context = .{
+        .calls = 0,
+        .payload_seen = 0,
+    };
+    var target = abi.NativeTarget{
+        .context = @ptrCast(&native_invoke_test_context),
+        .call = &nativeInvokeTestCall,
+        .retain = &nativeInvokeUnusedRetain,
+        .release = &nativeInvokeUnusedRelease,
+    };
+    const payload = NativeInvokeTestPayload{ .value = 7 };
+
+    try std.testing.expect(nativeInvoke(&target, &payload));
+    try std.testing.expectEqual(@as(u32, 1), native_invoke_test_context.calls);
+    try std.testing.expectEqual(@as(u32, 7), native_invoke_test_context.payload_seen);
+}
+
+test "native capsule finalizer releases and removes loader ownership" {
+    reset();
+    defer reset();
+    native_lifetime_test_context = .{
+        .retains = 0,
+        .releases = 0,
+    };
+
+    const capsule = blk: {
+        const contract_id = try std.heap.c_allocator.dupeSentinel(u8, "native:test", 0);
+        errdefer std.heap.c_allocator.free(contract_id);
+
+        const entry = try std.heap.c_allocator.create(NativeCapsule);
+        errdefer std.heap.c_allocator.destroy(entry);
+        entry.* = .{
+            .contract_id = contract_id,
+            .target = .{
+                .context = @ptrCast(&native_lifetime_test_context),
+                .call = &nativeInvokeTestCall,
+                .retain = &nativeLifetimeTestRetain,
+                .release = &nativeLifetimeTestRelease,
+            },
+        };
+        try native_capsules.put(std.heap.c_allocator, entry, {});
+        entry.target.retain(entry.target.context);
+        break :blk entry;
+    };
+
+    try std.testing.expect(native_capsules.contains(capsule));
+    try std.testing.expectEqual(@as(u32, 1), native_lifetime_test_context.retains);
+
+    nativeUserPtrFinalizer(capsule);
+    try std.testing.expect(!native_capsules.contains(capsule));
+    try std.testing.expectEqual(@as(u32, 1), native_lifetime_test_context.releases);
+
+    nativeUserPtrFinalizer(capsule);
+    try std.testing.expectEqual(@as(u32, 1), native_lifetime_test_context.releases);
+}
+
 test "openCandidate sees updated module contents when target path is replaced" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
     const allocator = std.testing.allocator;
-    const dir_path = try tmp_dir.dir.realpathAlloc(allocator, ".");
+    const dir_path = try realPathAlloc(tmp_dir.dir, allocator);
     defer allocator.free(dir_path);
     defer reset();
 
@@ -1036,21 +1298,22 @@ test "openCandidate sees updated module contents when target path is replaced" {
 
     try testBuildReloadFixture(allocator, first_output, "1.0");
     try testBuildReloadFixture(allocator, second_output, "2.0");
-    try std.fs.copyFileAbsolute(first_output, live_output, .{});
+    const io = loader_io.get();
+    try std.Io.Dir.copyFileAbsolute(first_output, live_output, io, .{});
 
     var first = try openCandidate(allocator, "sample-module.json", live_output, abi.LoaderAbiVersion);
     const installed = try installCandidate(&first, null);
     try std.testing.expectEqualStrings("1.0", std.mem.span(installed.live_state.?.generic_manifest.module_version));
 
-    tmp_dir.dir.deleteFile("sample-live.old") catch |err| switch (err) {
+    tmp_dir.dir.deleteFile(io, "sample-live.old") catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
-    tmp_dir.dir.rename(std.fs.path.basename(live_output), "sample-live.old") catch |err| switch (err) {
+    tmp_dir.dir.rename(std.fs.path.basename(live_output), tmp_dir.dir, "sample-live.old", io) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
-    try std.fs.copyFileAbsolute(second_output, live_output, .{});
+    try std.Io.Dir.copyFileAbsolute(second_output, live_output, io, .{});
 
     var reloaded = try openCandidate(allocator, "sample-module.json", live_output, abi.LoaderAbiVersion);
     defer reloaded.deinit(null);

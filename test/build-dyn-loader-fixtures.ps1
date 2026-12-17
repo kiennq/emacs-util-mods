@@ -16,7 +16,7 @@ function Get-ModuleExtension {
 
 function Get-TargetArgs {
   if ($IsWindows) {
-    return @('-target', 'x86_64-windows-gnu')
+    return @('-Dtarget=x86_64-windows-gnu')
   }
 
   return @()
@@ -24,10 +24,10 @@ function Get-TargetArgs {
 
 function Get-FixtureSource([string]$Version, [int]$ReturnValue, [int]$VariableValue, [int]$MinArity, [int]$MaxArity) {
   $template = @'
-const c = @cImport({
-    @cInclude("emacs-module.h");
-    @cInclude("stdlib.h");
-});
+const c = @import("emacs_c");
+
+extern fn malloc(size: usize) ?*anyopaque;
+extern fn free(ptr: ?*anyopaque) void;
 
 const DispatchFn = *const fn (u32, ?*c.emacs_env, isize, [*c]c.emacs_value, ?*anyopaque) callconv(.c) c.emacs_value;
 const VariableGetFn = *const fn (u32, ?*c.emacs_env, ?*anyopaque) callconv(.c) c.emacs_value;
@@ -75,12 +75,12 @@ fn makeNil(raw_env: ?*c.emacs_env) c.emacs_value {
 }
 
 fn fixtureObjectFinalize(ptr: ?*anyopaque) callconv(.c) void {
-    c.free(ptr);
+    free(ptr);
 }
 
 fn makeFixtureObject(raw_env: ?*c.emacs_env) c.emacs_value {
     const env = raw_env orelse unreachable;
-    const ptr = c.malloc(@sizeOf(FixtureObject)) orelse return makeNil(raw_env);
+    const ptr = malloc(@sizeOf(FixtureObject)) orelse return makeNil(raw_env);
     const object: *FixtureObject = @ptrCast(@alignCast(ptr));
     object.* = .{ .marker = __RETURN_VALUE__ };
     return env.make_user_ptr.?(env, &fixtureObjectFinalize, object);
@@ -112,11 +112,11 @@ export fn fixtureInvoke(export_id: u32, raw_env: ?*c.emacs_env, nargs: isize, ar
             const env = raw_env orelse unreachable;
             const old_ptr = env.get_user_ptr.?(env, args[0]) orelse
                 break :blk makeNil(raw_env);
-            const new_ptr = c.malloc(@sizeOf(FixtureObject)) orelse
+                    const new_ptr = malloc(@sizeOf(FixtureObject)) orelse
                 break :blk makeNil(raw_env);
             const object: *FixtureObject = @ptrCast(@alignCast(new_ptr));
             object.* = .{ .marker = __RETURN_VALUE__ };
-            c.free(old_ptr);
+                    free(old_ptr);
             env.set_user_ptr.?(env, args[0], new_ptr);
             break :blk makeInteger(raw_env, __RETURN_VALUE__);
         },
@@ -221,9 +221,7 @@ export fn loader_module_init_generic(manifest: *GenericManifest) callconv(.c) vo
 
 function Get-PassthroughFixtureSource {
   return @'
-const c = @cImport({
-    @cInclude("emacs-module.h");
-});
+const c = @import("emacs_c");
 
 const DispatchFn = *const fn (u32, ?*c.emacs_env, isize, [*c]c.emacs_value, ?*anyopaque) callconv(.c) c.emacs_value;
 const VariableGetFn = *const fn (u32, ?*c.emacs_env, ?*anyopaque) callconv(.c) c.emacs_value;
@@ -300,59 +298,111 @@ export fn loader_module_init_generic(manifest: *GenericManifest) callconv(.c) vo
 '@
 }
 
+function Write-FixtureBuildFile([string]$Name, [string]$WorkDir) {
+  $buildPath = Join-Path $WorkDir "$Name-build.zig"
+  $template = @'
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+  const target = b.standardTargetOptions(.{});
+  const optimize = b.standardOptimizeOption(.{});
+  const include_dir = b.option([]const u8, "include-dir", "Emacs include directory") orelse "../../include";
+
+  const headers = b.addWriteFiles();
+  const emacs_h = headers.add(
+    "emacs.h",
+    "#define _POSIX_C_SOURCE 199309L\n#include <emacs-module.h>\n",
+  );
+  const translate_emacs = b.addTranslateC(.{
+    .root_source_file = emacs_h,
+    .target = target,
+    .optimize = optimize,
+  });
+  translate_emacs.addIncludePath(.{ .cwd_relative = include_dir });
+  const emacs_c = translate_emacs.createModule();
+
+  const fixture_mod = b.createModule(.{
+    .root_source_file = b.path("__NAME__.zig"),
+    .target = target,
+    .optimize = optimize,
+    .strip = optimize != .debug,
+    .link_libc = true,
+    .imports = &.{
+      .{ .name = "emacs_c", .module = emacs_c },
+    },
+  });
+  fixture_mod.addIncludePath(.{ .cwd_relative = include_dir });
+
+  const fixture_lib = b.addLibrary(.{
+    .name = "__NAME__",
+    .linkage = .dynamic,
+    .root_module = fixture_mod,
+  });
+  const extension = switch (target.result.os.tag) {
+    .windows => ".dll",
+    .macos => ".dylib",
+    else => ".so",
+  };
+  const install_fixture = b.addInstallFile(fixture_lib.getEmittedBin(), b.fmt("bin/__NAME__{s}", .{extension}));
+  b.getInstallStep().dependOn(&install_fixture.step);
+}
+'@
+
+  Set-Content -Path $buildPath -Value ($template.Replace('__NAME__', $Name)) -Encoding utf8NoBOM
+  return $buildPath
+}
+
 function Build-Fixture([string]$Name, [string]$Version, [int]$ReturnValue, [int]$VariableValue, [int]$MinArity, [int]$MaxArity) {
   $extension = Get-ModuleExtension
-  $sourcePath = Join-Path $OutputDir "$Name.zig"
+  $fixtureDir = Join-Path $OutputDir $Name
+  New-Item -ItemType Directory -Force -Path $fixtureDir | Out-Null
+  $sourcePath = Join-Path $fixtureDir "$Name.zig"
   $outputPath = Join-Path $OutputDir "$Name$extension"
-  $emitArg = "-femit-bin=$outputPath"
 
   Set-Content -Path $sourcePath -Value (Get-FixtureSource -Version $Version -ReturnValue $ReturnValue -VariableValue $VariableValue -MinArity $MinArity -MaxArity $MaxArity) -Encoding utf8NoBOM
+  $buildFile = Write-FixtureBuildFile -Name $Name -WorkDir $fixtureDir
 
   $command = @(
-    'zig', 'build-lib',
-    '-dynamic',
-    '-O', 'ReleaseSafe',
-    '-fstrip',
-    '-lc',
-    '-I', $IncludeDir
-  ) + (Get-TargetArgs) + @(
-    $sourcePath,
-    $emitArg
-  )
+    'zig', 'build',
+    '--build-file', $buildFile,
+    "-Dinclude-dir=$IncludeDir",
+    '-Doptimize=safe'
+  ) + (Get-TargetArgs) + @('install')
 
   & $command[0] $command[1..($command.Length - 1)]
   if ($LASTEXITCODE -ne 0) {
     throw "failed to build dyn-loader fixture $Name"
   }
 
+  $emittedPath = Join-Path (Join-Path (Join-Path $fixtureDir 'zig-out') 'bin') "$Name$extension"
+  Copy-Item -Path $emittedPath -Destination $outputPath -Force
   return $outputPath
 }
 
 function Build-PassthroughFixture {
   $extension = Get-ModuleExtension
-  $sourcePath = Join-Path $OutputDir 'fixture-passthrough.zig'
+  $fixtureDir = Join-Path $OutputDir 'fixture-passthrough'
+  New-Item -ItemType Directory -Force -Path $fixtureDir | Out-Null
+  $sourcePath = Join-Path $fixtureDir 'fixture-passthrough.zig'
   $outputPath = Join-Path $OutputDir "fixture-passthrough$extension"
-  $emitArg = "-femit-bin=$outputPath"
 
   Set-Content -Path $sourcePath -Value (Get-PassthroughFixtureSource) -Encoding utf8NoBOM
+  $buildFile = Write-FixtureBuildFile -Name 'fixture-passthrough' -WorkDir $fixtureDir
 
   $command = @(
-    'zig', 'build-lib',
-    '-dynamic',
-    '-O', 'ReleaseSafe',
-    '-fstrip',
-    '-lc',
-    '-I', $IncludeDir
-  ) + (Get-TargetArgs) + @(
-    $sourcePath,
-    $emitArg
-  )
+    'zig', 'build',
+    '--build-file', $buildFile,
+    "-Dinclude-dir=$IncludeDir",
+    '-Doptimize=safe'
+  ) + (Get-TargetArgs) + @('install')
 
   & $command[0] $command[1..($command.Length - 1)]
   if ($LASTEXITCODE -ne 0) {
     throw 'failed to build dyn-loader passthrough fixture'
   }
 
+  $emittedPath = Join-Path (Join-Path (Join-Path $fixtureDir 'zig-out') 'bin') "fixture-passthrough$extension"
+  Copy-Item -Path $emittedPath -Destination $outputPath -Force
   return $outputPath
 }
 

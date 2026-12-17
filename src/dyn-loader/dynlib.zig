@@ -3,14 +3,10 @@ const std = @import("std");
 
 const posix = switch (builtin.os.tag) {
     .windows => struct {},
-    else => @cImport({
-        @cInclude("dlfcn.h");
-    }),
+    else => @import("posix_c"),
 };
 const win = switch (builtin.os.tag) {
-    .windows => @cImport({
-        @cInclude("windows.h");
-    }),
+    .windows => @import("windows_c"),
     else => struct {},
 };
 
@@ -28,7 +24,7 @@ pub const Library = struct {
             },
             else => blk: {
                 // dlopen requires a null-terminated C string.
-                const path_z = try allocator.dupeZ(u8, path);
+                const path_z = try allocator.dupeSentinel(u8, path, 0);
                 defer allocator.free(path_z);
                 const handle = posix.dlopen(path_z.ptr, posix.RTLD_NOW | posix.RTLD_LOCAL) orelse
                     return error.OpenLibraryFailed;

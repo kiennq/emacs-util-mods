@@ -7,6 +7,22 @@ pub const VariableGetFn = *const fn (u32, ?*emacs.c.emacs_env, ?*anyopaque) call
 pub const VariableSetFn = *const fn (u32, ?*emacs.c.emacs_env, emacs.c.emacs_value, ?*anyopaque) callconv(.c) emacs.c.emacs_value;
 pub const CleanupFn = *const fn (?*emacs.c.emacs_env) callconv(.c) void;
 pub const CleanupSymbolName: [:0]const u8 = "loader_module_cleanup";
+pub const NativeInitSymbol: [:0]const u8 = "loader_module_init_native_v1";
+
+pub const NativeTarget = extern struct {
+    context: *anyopaque,
+    call: *const fn (*anyopaque, *const anyopaque) callconv(.c) bool,
+    retain: *const fn (*anyopaque) callconv(.c) void,
+    release: *const fn (*anyopaque) callconv(.c) void,
+};
+
+pub const NativeApiV1 = extern struct {
+    box: *const fn (?*emacs.c.emacs_env, [*:0]const u8, *const NativeTarget) callconv(.c) emacs.c.emacs_value,
+    unbox: *const fn (?*emacs.c.emacs_env, emacs.c.emacs_value, [*:0]const u8, *NativeTarget) callconv(.c) bool,
+    invoke: *const fn (*const NativeTarget, *const anyopaque) callconv(.c) bool,
+};
+
+pub const NativeInitFn = *const fn (*const NativeApiV1) callconv(.c) void;
 
 pub const ExportKind = enum(u32) {
     function = 1,
@@ -44,7 +60,7 @@ test "manifest can describe generic function and variable exports" {
     const exports = [_]ExportDescriptor{
         .{
             .export_id = 1,
-            .kind = @intFromEnum(ExportKind.function),
+            .kind = @backingInt(ExportKind.function),
             .lisp_name = "sample--ping",
             .min_arity = 0,
             .max_arity = 0,
@@ -53,7 +69,7 @@ test "manifest can describe generic function and variable exports" {
         },
         .{
             .export_id = 2,
-            .kind = @intFromEnum(ExportKind.variable),
+            .kind = @backingInt(ExportKind.variable),
             .lisp_name = "sample-mode",
             .min_arity = 0,
             .max_arity = 0,
@@ -73,7 +89,7 @@ test "manifest can describe generic function and variable exports" {
     };
 
     try std.testing.expectEqual(@as(u32, 2), manifest.exports_len);
-    try std.testing.expectEqual(@intFromEnum(ExportKind.function), manifest.exports[0].kind);
+    try std.testing.expectEqual(@backingInt(ExportKind.function), manifest.exports[0].kind);
     try std.testing.expectEqualStrings("sample-mode", std.mem.span(manifest.exports[1].lisp_name));
     try std.testing.expectEqual(ExportFlag.writable, manifest.exports[1].flags);
 }

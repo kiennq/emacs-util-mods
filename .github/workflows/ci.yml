@@ -15,8 +15,16 @@ jobs:
         include:
           - os: ubuntu-latest
             module: dyn-loader
+            zig: 0.17.0
           - os: windows-latest
             module: dyn-loader
+            zig: 0.17.0
+          - os: ubuntu-latest
+            module: dyn-loader
+            zig: 0.17.1
+          - os: windows-latest
+            module: dyn-loader
+            zig: 0.17.1
 
     steps:
       - name: Checkout
@@ -25,7 +33,11 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.15.2
+          version: ${{ matrix.zig }}
+
+      - name: Verify source-only package build
+        shell: pwsh
+        run: zig build -Dsource-only
 
       - name: Run Zig tests
         shell: pwsh
@@ -55,7 +67,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.15.2
+          version: 0.17.1
 
       - name: Setup Emacs (Unix)
         if: runner.os != 'Windows'

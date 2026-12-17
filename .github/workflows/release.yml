@@ -104,7 +104,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.15.2
+          version: 0.17.1
 
       - name: Restore Zig caches
         uses: actions/cache@v4
@@ -112,9 +112,9 @@ jobs:
           path: |
             .zig-cache/global
             src/${{ matrix.module }}/.zig-cache
-          key: release-zig-${{ runner.os }}-${{ matrix.module }}-${{ matrix.arch }}-0.15.2-${{ hashFiles('VERSION', 'build.zig', 'src/**') }}
+          key: release-zig-${{ runner.os }}-${{ matrix.module }}-${{ matrix.arch }}-0.17.1-${{ hashFiles('VERSION', 'build.zig', 'build.zig.zon', 'src/**') }}
           restore-keys: |
-            release-zig-${{ runner.os }}-${{ matrix.module }}-${{ matrix.arch }}-0.15.2-
+            release-zig-${{ runner.os }}-${{ matrix.module }}-${{ matrix.arch }}-0.17.1-
 
       - name: Build module
         shell: pwsh

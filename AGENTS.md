@@ -192,7 +192,7 @@ After editing any `.zig` file:
 - `zig build test` is necessary but not sufficient for behavioral changes.
 - If you touch module loading or exported feature behavior, also run the relevant Emacs batch test.
 - CI currently uses:
-  - Zig `0.15.2`
+  - Zig `0.17.0` and `0.17.1`
   - Emacs `29.4`
   - Ubuntu and Windows runners
 
